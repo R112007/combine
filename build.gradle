@@ -39,7 +39,7 @@ ext {    // Mindustry version to depend on.
     // - latest: depend on the latest release of mindustry
     // - be: depend on the very latest commit of mindustry
     // - v<number>: depend on a specific commit
-    mindustryVersion = "v160.7"
+    mindustryVersion = "v160.8"
     isWindows = System.getProperty("os.name").toLowerCase().contains("windows")
     sdkRoot = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
 }
@@ -150,9 +150,10 @@ def installMod = tasks.register("installMod", Copy) {
     def modsDir = isWindows
             ? new File(System.getenv("APPDATA"), "Mindustry/mods")
             : new File(System.getProperty("user.home"), ".local/share/Mindustry/mods")
-
+    def des=new File("C:/Users/18287/Desktop")
     from(layout.buildDirectory.file("libs/${project.name}.jar"))
     into(modsDir)
+    into(des)
 
     doFirst {
         if (!modsDir.exists()) {

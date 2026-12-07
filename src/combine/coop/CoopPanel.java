@@ -121,7 +121,7 @@ public class CoopPanel {
 
   /** 玩家点击了某个格子：是协作组合方块就弹面板，否则收起。 */
   public static void tapped(mindustry.world.Tile tile) {
-    if (!enabled || Vars.headless || !built)
+    if (Vars.headless)
       return;
     try {
       Building b = tile == null ? null : tile.build;
@@ -133,6 +133,9 @@ public class CoopPanel {
       // 组合体共享面板（新）：和详情面板共用同一次点击 / 同一套去抖 ——
       // 两张面板要么一起弹、要么一起收，位置也好互相避让（用户要求"不要和详情面板重叠"）。
       combine.net.ComboSharePanel.tapped(b);
+      // 共享面板有自己的初始化兜底；详情面板没建好/被设置关闭时，不能连带让共享面板也失效。
+      if (!enabled || !built)
+        return;
       // 设置里关掉"显示悬浮信息面板"：点了也不弹（用户要求做成开关）
       if (!combine.util.ComboUi.panel()) {
         hide();
@@ -188,7 +191,10 @@ public class CoopPanel {
       return false;
     // 【合体炮台（超级组合炮台）已独立到 merge 项目】本项目不再有那种方块，
     // 这里只剩"组合方块（本模组替换出来的）+ 协作组合（mod 方块）"两条路。
-    boolean combined = isCombined(b.block);
+    // 【跨模组组合体】merge/combineunit 的合体炮台、工厂和巨兽不一定在
+    // BlockCloner.comboToOriginal 里；它们同样带 comboLeader/comboGroup 约定字段。
+    // 只按“本模组替换表”判定会把它们漏掉，用户看到的就是“点合体炮台不弹面板”。
+    boolean combined = isCombined(b.block) || combine.util.ComboReflect.isComboBuild(b);
     if (!CoopCombo.eligible(b.block) && !combined)
       return false;
     // 【用户报的"有时候点组合体不弹面板"】以前这里还要求"这一台自己的 items/liquids 非空"，
@@ -474,6 +480,11 @@ public class CoopPanel {
         // 按 HeatBlock.heat() 求和永远是 0 —— 但它们自己的 heatReq（原版热条读的就是它）
         // 就是"这一台实际拿到的热"。取两者较大的那个，面板就不会显示成 0
         // （用户报："afflict 的悬浮面板显示热量是 0"）。
+        // 组合建筑自己缓存的 comboTotalHeat 才是实际参与配方的整组热量；
+        // 逐成员 HeatBlock.heat() 在“唯一出口”语义下可能被拆成若干份，直接用会显示偏小/偏大。
+        Float actualHeat = combine.util.ComboReflect.getFloat(build, "comboTotalHeat");
+        if (actualHeat != null)
+          heatSum = Math.max(heatSum, actualHeat);
         heatSum = Math.max(heatSum, ownReceivedHeat(build));
         if (anyHeat) {
           String line = (int) heatSum
@@ -567,6 +578,8 @@ public class CoopPanel {
     StringBuilder sb = new StringBuilder(64);
     Seq<Building> members = members(build);
     sb.append(members.size).append('|');
+    sb.append(combine.net.ComboNet.panelItemCap(build)).append(':')
+        .append(Math.round(combine.net.ComboNet.panelLiquidCap(build) * 10f)).append('|');
     // 【指纹必须和"画出来的那份池子"同源】以前读的是 build.items/liquids（这台方块**自己**
     // 的模块），而面板画的是 ComboNet.panelItemPool/PanelLiquidPool（并池之后可能是整张网络里
     // 别人的那一份）。两者不同源时：池子在别人手里 → 面板数字冻住不刷新；自己那份在动 →
@@ -583,11 +596,14 @@ public class CoopPanel {
     sb.append('|');
     try {
       float h = 0f;
+      Float actual = combine.util.ComboReflect.getFloat(build, "comboTotalHeat");
+      if (actual != null)
+        h = actual;
       for (Building m : members) {
         if (m instanceof mindustry.world.blocks.heat.HeatBlock hb)
-          h += Math.max(0f, hb.heat());
+          h = Math.max(h, hb.heat());
       }
-      sb.append(Math.round(h));
+      sb.append(Math.round(Math.max(h, ownReceivedHeat(build))));
     } catch (Throwable ignored) {
     }
     return sb.toString();

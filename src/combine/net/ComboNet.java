@@ -137,6 +137,43 @@ public class ComboNet {
     }
 
     /**
+     * 已知拓扑变化、但该方块不一定能走 TileChange 判据时调用。
+     * 立刻失效面板缓存，下一帧重建网络索引。
+     */
+    public static void topologyChanged(){
+        invalidateComponentCache();
+        markDirty();
+    }
+
+    /**
+     * 成员被拆走/搬成载荷后，清掉组合节点里显式指向它的连线。
+     *
+     * <p>只清 netByPos 不够：节点面板的“连接数”和世界里的节点激光读的是 {@code links}
+     * 本身，目标方块已经不在了但坐标还在时，用户看到的链接仍然连着。
+     */
+    public static void disconnectRemovedMember(Building removed){
+        if(removed == null) return;
+        int pos = removed.pos();
+        try{
+            for(Building build : CoopCombo.trackedNodesCopy()){
+                if(build instanceof ComboNode.ComboNodeBuild node && node.links != null){
+                    boolean changed = node.links.removeValue(pos);
+                    if(node.power != null && node.power.links.removeValue(pos)) changed = true;
+                    if(changed){
+                        try{
+                            new mindustry.world.blocks.power.PowerGraph().reflow(node);
+                        }catch(Throwable ignored){
+                        }
+                        node.noSleep();
+                    }
+                }
+            }
+        }catch(Throwable ignored){
+        }
+        topologyChanged();
+    }
+
+    /**
      * 「组合总开关」关掉时调用：把**已经并在一起**的组合体拆回"每台各一份"
      * （物品/液体按各自容量比例分，总量不变；核心池不拆）。
      *
@@ -1347,7 +1384,11 @@ public class ComboNet {
             _tC = System.nanoTime();
 
             // 6) 断开连接器/节点时：被多个分量共用的模块按分量容量比例拆开，总值不变。
-            splitAcrossComponents(compMembers);
+            // 读档窗口例外：此时“多个分量”很可能只是连接器/本地组还没恢复完的暂态，
+            // 各成员手里的全量池子也不是真库存。此时拆一次就会得到“存档量 ÷ 成员数”，
+            // 后面再合并也只剩均分后的小份。先保留副本，交给 mergeComponent 按去重语义收口。
+            if(!loadPhase)
+                splitAcrossComponents(compMembers);
             _tD = System.nanoTime();
 
             // 6.5) 共享配置：同一张网络里的连接件统一成同一份，并建"成员 -> 网络配置"索引。

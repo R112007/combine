@@ -267,6 +267,8 @@ public class CombinedVariableReactor extends VariableReactor {
     public boolean acceptLiquid(Building source, Liquid liquid) {
       if (!block.hasLiquids || liquid == null)
         return false;
+      if (source != null && source.liquids == liquids)
+        return false;
       return block.consumesLiquid(liquid)
           && liquids != null && liquids.get(liquid) < Math.max(comboTotalLiquidCap, 1f) - 0.01f;
     }
@@ -275,10 +277,12 @@ public class CombinedVariableReactor extends VariableReactor {
     public void handleLiquid(Building source, Liquid liquid, float amount) {
       if (amount <= 0.001f)
         return;
-      float room = Math.max(comboTotalLiquidCap, 0f) - liquids.get(liquid);
-      if (room <= 0f)
-        return;
-      super.handleLiquid(source, liquid, Math.min(amount, room));
+      float actual = Math.min(amount, Math.max(0f, comboTotalLiquidCap - liquids.get(liquid)));
+      if (actual > 0.001f)
+        liquids.add(liquid, actual);
+      float refund = amount - actual;
+      if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
+        source.liquids.add(liquid, refund);
     }
 
     @Override

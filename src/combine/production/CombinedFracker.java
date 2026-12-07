@@ -318,10 +318,14 @@ public class CombinedFracker extends Fracker {
          */
         @Override
         public void handleLiquid(Building source, Liquid liquid, float amount) {
-            float room = Math.max(comboTotalLiquidCap, 0f) - liquids.get(liquid);
-            if (room <= 0f)
+            if (amount <= 0.001f || liquids == null || liquid == null)
                 return;
-            super.handleLiquid(source, liquid, Math.min(amount, room));
+            float actual = Math.min(amount, Math.max(0f, comboTotalLiquidCap - liquids.get(liquid)));
+            if (actual > 0.001f)
+                liquids.add(liquid, actual);
+            float refund = amount - actual;
+            if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
+                source.liquids.add(liquid, refund);
         }
 
         /** 物品同理：满了就不再收（原版 handleItem 也是无脑 add）。 */
@@ -351,6 +355,8 @@ public class CombinedFracker extends Fracker {
             // 拒收就会缺料 → efficiency=0 → 完全不工作；面板上也看不到需要的那种液体。
             // 现在：只有本机真正消费的液体才收，收到"整组容量"为止；纯产出泵仍然拒收。
             if (!consumesLiquid(liquid))
+                return false;
+            if (source != null && source.liquids == liquids)
                 return false;
             return liquids != null && liquids.get(liquid) < Math.max(comboTotalLiquidCap, 1f) - 0.01f;
         }

@@ -5,6 +5,7 @@ import combine.util.ComboReflect;
 import arc.Core;
 import arc.graphics.Color;
 import arc.graphics.g2d.TextureRegion;
+import arc.math.Interp;
 import arc.math.Mathf;
 import arc.scene.ui.Image;
 import arc.scene.ui.layout.Table;
@@ -14,10 +15,14 @@ import arc.struct.ObjectSet;
 import arc.struct.Queue;
 import arc.struct.Seq;
 import arc.util.Strings;
+import arc.util.Tmp;
 import arc.util.io.Reads;
 import arc.util.io.Writes;
+import mindustry.content.Fx;
+import mindustry.entities.Effect;
 import mindustry.game.Team;
 import mindustry.gen.Building;
+import mindustry.gen.Call;
 import mindustry.graphics.Pal;
 import mindustry.type.Item;
 import mindustry.type.Liquid;
@@ -81,6 +86,7 @@ public class CombinedLandingPad extends LandingPad {
     }
 
     public class CombinedLandingPadBuild extends LandingPadBuild implements combine.saves.ComboSaved {
+        private static boolean dispatchingGroupLanding;
         public CombinedLandingPadBuild comboLeader;
         public Seq<CombinedLandingPadBuild> comboGroup = new Seq<>();
         public boolean comboDirty = true;
@@ -521,10 +527,14 @@ public class CombinedLandingPad extends LandingPad {
             if (isLeader() && comboDirty)
                 rebuildCombo();
 
-            // 原版 LandingPadBuild.updateTile：等待队列、落地动画、
-            // items.set(arriving, itemCapacity) 入池、耗水、向外输出 ——
-            // items/liquids 已指向共享池，天然池化，无需改动。
-            super.updateTile();
+            if (group().size <= 1) {
+                // 单台继续完全走原版。
+                super.updateTile();
+            } else {
+                // 原版结算用 items.set()，多台共享池时后落地的会覆盖前面的物资。
+                // 组合态必须完整接管本 tick，并把每台落地量累加进共享池。
+                updateGroupedTile();
+            }
 
             // 液体超限反注入：池子超过组合总容量（旧档残留/合并超额）时，
             // 把多余液体推回相邻液体网络，而不是截断销毁。
@@ -536,6 +546,143 @@ public class CombinedLandingPad extends LandingPad {
             }
         }
 
+        /** 组合态在同一轮启动所有已就绪配置；同材料的多台成员也一起启动。 */
+        @Override
+        public void handleLanding() {
+            if (group().size <= 1) {
+                startLanding();
+                return;
+            }
+
+            // Call.landingPadLanded 在服务端会同步回调本方法。用重入闸避免成员之间互相递归，
+            // 同时让每个成员各自收到原版的落地动画包。
+            if (dispatchingGroupLanding) {
+                if (arriving == null)
+                    startLanding();
+                return;
+            }
+
+            Item landed = config;
+            if (landed == null)
+                return;
+            dispatchingGroupLanding = true;
+            try {
+                ObjectSet<Item> readyImports = new ObjectSet<>();
+                for (CombinedLandingPadBuild member : group()) {
+                    if (member.isValid() && member.config != null
+                            && member.hasReadyImport(member.config))
+                        readyImports.add(member.config);
+                }
+
+                for (CombinedLandingPadBuild member : group()) {
+                    if (!member.isValid() || member.config == null || member.arriving != null
+                            || member.cooldown > 0.0001f || member.items.total() != 0
+                            || !member.hasLandingResources() || !readyImports.contains(member.config))
+                        continue;
+
+                    if (member == this) {
+                        member.startLanding();
+                    } else {
+                        Call.landingPadLanded(member.tile);
+                        // 无客户端/部分本地测试路径不会回调查询目标成员；直接补启动，
+                        // 否则同一材料的后续接收台会一直等不到本轮落地。
+                        if (member.arriving == null)
+                            member.startLanding();
+                    }
+                }
+            } finally {
+                dispatchingGroupLanding = false;
+            }
+        }
+
+        private boolean hasLandingResources() {
+            if (isFake())
+                return true;
+            // 同组后续成员此时可能还没轮到本 tick 更新，efficiency 仍是 0。
+            // 组合池已共享液体时直接检查实际库存，避免漏启动同材料的其他接收台。
+            return efficiency > 0f
+                    || (consumeLiquid != null && liquids != null && liquids.get(consumeLiquid) > 0f);
+        }
+
+        private boolean hasReadyImport(Item item) {
+            if (isFake())
+                return true;
+            if (!state.isCampaign() || state.getPlanet() == null
+                    || state.getPlanet().campaignRules.legacyLaunchPads || state.rules.sector == null)
+                return false;
+
+            var info = state.rules.sector.info;
+            return info.getImportRate(state.getPlanet(), item) > 0f
+                    && info.importCooldownTimers.get(item, 0f) >= 1f;
+        }
+
+        private void startLanding() {
+            super.handleLanding();
+        }
+
+        private void updateGroupedTile() {
+            updateTimers();
+
+            if (arriving != null) {
+                if (!headless) {
+                    float progress = Interp.pow5Out.apply(arrivingTimer);
+                    landParticleTimer += progress * delta() / 2f;
+                    if (landParticleTimer >= 1f) {
+                        tile.getLinkedTiles(t -> {
+                            if (Mathf.chance(0.1)) {
+                                Fx.podLandDust.at(t.worldx(), t.worldy(),
+                                        angleTo(t.worldx(), t.worldy()) + Mathf.range(30f),
+                                        Tmp.c1.set(t.floor().mapColor).mul(1.5f + Mathf.range(0.15f)));
+                            }
+                        });
+                        landParticleTimer = 0f;
+                    }
+                }
+
+                arrivingTimer += delta() / arrivalDuration;
+                float removed = Math.min(consumeLiquidAmount / arrivalDuration * delta(),
+                        consumeLiquidAmount - liquidRemoved);
+                liquidRemoved += removed;
+                liquids.remove(consumeLiquid, removed);
+                if (Mathf.chanceDelta(coolingEffectChance * Interp.pow5Out.apply(arrivingTimer)))
+                    coolingEffect.at(this);
+
+                if (arrivingTimer >= 1f) {
+                    liquids.remove(consumeLiquid, consumeLiquidAmount - liquidRemoved);
+                    landEffect.at(this);
+                    Effect.shake(3f, 3f, this);
+
+                    Item landed = arriving;
+                    items.add(landed, itemCapacity);
+                    if (!isFake()) {
+                        produced(landed, itemCapacity);
+                        state.getSector().info.handleItemImport(landed, itemCapacity);
+                    }
+                    arriving = null;
+                    arrivingTimer = 0f;
+                }
+            }
+
+            if (items.total() > 0) {
+                Item output = config != null && items.get(config) == items.total() ? config : null;
+                dumpAccumulate(output);
+            }
+
+            if (arriving == null) {
+                cooldown = Mathf.clamp(cooldown - delta() / cooldownTime);
+            }
+
+            if (canStartGroupLanding())
+                handleLanding();
+        }
+
+        private boolean canStartGroupLanding() {
+            if (config == null || arriving != null || cooldown > 0.0001f || efficiency <= 0f
+                    || items.total() != 0)
+                return false;
+            return hasReadyImport(config);
+        }
+
         @Override
         public int getMaximumAccepted(Item item) {
             return Math.max(comboTotalItemCap, 1);
@@ -545,6 +692,8 @@ public class CombinedLandingPad extends LandingPad {
         @Override
         public boolean acceptLiquid(Building source, Liquid liquid) {
             if (!block.hasLiquids)
+                return false;
+            if (source != null && source.liquids == liquids)
                 return false;
             // 只接受冷却液（原版 consumeLiquid 字段本身就是 Liquid），
             // 且按组合池总量限制 —— 原版默认按 block.liquidCapacity(9999) 放行会超限
@@ -562,7 +711,7 @@ public class CombinedLandingPad extends LandingPad {
                 liquids.add(liquid, actual);
             // 未接收部分退回源端，防止源端因 9999 假容量被过度扣除
             float refund = amount - actual;
-            if (refund > 0.001f && source != null && source.liquids != null)
+            if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
                 source.liquids.add(liquid, refund);
         }
 

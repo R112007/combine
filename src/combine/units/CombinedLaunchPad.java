@@ -620,6 +620,8 @@ public class CombinedLaunchPad extends LaunchPad {
         public boolean acceptLiquid(Building source, Liquid liquid) {
             if (!block.hasLiquids)
                 return false;
+            if (source != null && source.liquids == liquids)
+                return false;
             boolean needed = ComboReflect.groupConsumesLiquid(this, liquid);
             return needed && liquids.get(liquid) < comboTotalLiquidCap - 0.001f;
         }
@@ -634,7 +636,7 @@ public class CombinedLaunchPad extends LaunchPad {
                 liquids.add(liquid, actual);
             // FIX: 将未接收的液体退回源端，防止因 block.liquidCapacity=9999f 导致源端过度扣除
             float refund = amount - actual;
-            if (refund > 0.001f && source != null && source.liquids != null)
+            if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
                 source.liquids.add(liquid, refund);
         }
 

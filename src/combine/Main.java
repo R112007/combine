@@ -11,6 +11,7 @@ import combine.net.ComboConnector;
 import combine.net.ComboNet;
 import combine.net.ComboNode;
 import combine.production.CombinedCrafter;
+import combine.production.CombinedDrill;
 import combine.production.CombinedFracker;
 import combine.production.CombinedGenerator;
 import combine.production.CombinedPump;
@@ -84,6 +85,9 @@ import mindustry.world.blocks.power.HeaterGenerator;
 import mindustry.world.blocks.power.ImpactReactor;
 import mindustry.world.blocks.power.NuclearReactor;
 import mindustry.world.blocks.production.AttributeCrafter;
+import mindustry.world.blocks.production.BeamDrill;
+import mindustry.world.blocks.production.BurstDrill;
+import mindustry.world.blocks.production.Drill;
 import mindustry.world.blocks.production.GenericCrafter;
 import mindustry.world.blocks.production.HeatCrafter;
 import mindustry.world.blocks.power.VariableReactor;
@@ -113,9 +117,31 @@ public class Main extends Mod {
 
   static JsonReader reader = new JsonReader();
   static JsonValue json;
+  /**
+   * 钻头组合只能有一个提供者：单独加载 combine 时由本模组接管；同时启用 merge 时由 merge
+   * 接管。两套都替换原版钻头会争抢内容表 id，也会生成两套不互认的钻头 Build/阴影像素。
+   */
+  static Boolean ownDrills;
+  static boolean useOwnDrills() {
+    if (ownDrills == null) {
+      try {
+        LoadedMod merge = Vars.mods == null ? null : Vars.mods.getMod("merge");
+        boolean providesDrills = merge != null && merge.enabled();
+        if (providesDrills) {
+          // 不能只看模组名：很老的 merge 版本还没有搬入钻头。只有它确实提供钻头实现时才让位。
+          Class.forName("merge.production.CombinedDrill", false, merge.main.getClass().getClassLoader());
+        }
+        ownDrills = !providesDrills;
+      } catch (Throwable ignored) {
+        ownDrills = true;
+      }
+    }
+    return ownDrills;
+  }
 
   @Override
   public void init() {
+    Log.info("[combine] 钻头组合提供者：@", useOwnDrills() ? "combine" : "merge");
     // 施工替换：残留的旧实例引用（其他模组静态字段等）→ 组合实例。
     Events.on(BlockBuildBeginEvent.class, e -> {
       if (e.breaking)
@@ -149,6 +175,8 @@ public class Main extends Mod {
     Events.on(mindustry.game.EventType.WorldLoadBeginEvent.class, e -> {
       // 换图：上一张图的"组合体共享配置"不能带到新图（新档里读到本块会再装回来）
       combine.saves.ComboShareState.onWorldLoadBegin();
+      if (useOwnDrills())
+        combine.production.OreShadow.onWorldLoadBegin();
       ComboReflect.clearSoloCache();
       combine.util.ComboTeams.clearTeamPlayerCache();
       ComboNet.beginWorldLoad();
@@ -161,6 +189,8 @@ public class Main extends Mod {
     Events.on(SaveLoadEvent.class, e -> {
       // 【必须在 beginWorldLoad 之前】读档末尾补一次"没读到本块就清空"（见 ComboShareState）
       combine.saves.ComboShareState.onLoadFinished();
+      if (useOwnDrills())
+        combine.production.OreShadow.onLoadFinished();
       ComboReflect.clearSoloCache();
       combine.util.ComboTeams.clearTeamPlayerCache();
       ComboNet.beginWorldLoad();
@@ -168,6 +198,8 @@ public class Main extends Mod {
     });
     Events.on(WorldLoadEvent.class, e -> {
       combine.saves.ComboShareState.onLoadFinished();
+      if (useOwnDrills())
+        combine.production.OreShadow.onLoadFinished();
       // 联机入服时 rules 是刚按名字反查出来的（researched/bannedBlocks 可能装着被替换掉的原版实例），
       // 必须在任何 UI/建造校验读到它之前纠正，否则客户端建造菜单里组合建筑会全部消失。
       Replacer.remapStaleContent();
@@ -238,9 +270,13 @@ public class Main extends Mod {
     // 设置里的"建筑组合开关"界面（客户端才有 UI，服务端自动跳过）
     combine.ui.ComboBlockList.register();
 
-    // 【合体钻头 / 矿物阴影已经搬到 merge 项目】合体炮台、合体工厂、合体钻头连同
-    // HUD 浮标入口（炮台合体 / 工厂合体 / 矿物阴影）都由 merge 提供；
-    // 本模组只保留"相邻/区域自动组合"这一半，不再往 HUD 上挂浮标。
+    // 单独加载 combine 时恢复矿物阴影入口；同时启用 merge 时由 merge 提供整套钻头功能，
+    // 这里不再挂第二个浮标或第二条 OreShadow 同步链路。
+    if (useOwnDrills()) {
+      combine.ui.ComboHudButton.register();
+      combine.production.OreShadow.register();
+      combine.production.OreShadowPlacer.register();
+    }
 
     Events.on(ClientLoadEvent.class, e -> combine.ui.ComboBlockList.register());
     // 客户端在这之后才把蓝图库从磁盘读进来（assets.load(schematics)），再兜一次键；
@@ -333,6 +369,8 @@ public class Main extends Mod {
 
   /** 客户端与（专用）服务端共用的内容装配。 */
   static boolean contentSetupDone = false;
+  /** 矿物阴影用的 1x1 钻头版本装配过没有。 */
+  static boolean shadowDrillsReady = false;
 
   void setupContent() {
     if (contentSetupDone)
@@ -384,6 +422,8 @@ public class Main extends Mod {
     combine.saves.ComboShareState.register();
     try {
       getWhiteList();
+      if (useOwnDrills())
+        processDrills();
       processModBlocks();
       processWalls();
       // 内容初始化期被"按引用抓走"的老方块实例（典型：组装机 UnitAssembler 配方里的
@@ -400,6 +440,10 @@ public class Main extends Mod {
       for (var entry : Replacer.replaced) {
         postInit(entry.value);
       }
+      // 【放在 postInit 之后】钻头的 localizedName / 图标先从原版方块补上，
+      // 再生成 shadow-* 版本，否则 1x1 版本会抄到 null。
+      if (useOwnDrills())
+        createShadowDrills();
       // 启动日志汇总（逐类刷屏已在 BlockCloner 里合并成一行）
       BlockCloner.logFallbackSummary();
       // 协作组合：抓取"放大前"的基础容量（必须在任何世界加载之前）
@@ -423,6 +467,109 @@ public class Main extends Mod {
       });
     } catch (Throwable t) {
       Log.err("[combine] content setup failed", t);
+    }
+  }
+
+  /**
+   * 把原版三种钻头替换成组合钻头（同 id、同名字 → 旧存档、蓝图和建造菜单无缝）。
+   *
+   * <p>只在 merge 未启用时执行。原版钻头不是 {@code Drill}/{@code BeamDrill}/{@code BurstDrill}
+   * 精确类的，留给 CoopCombo 的组合路径处理，避免破坏其他模组钻头自己的 build 行为。
+   */
+  void processDrills() {
+    Seq<Content> snapshot = new Seq<>(Vars.content.getBy(ContentType.block));
+    int count = 0;
+    for (var c : snapshot) {
+      Block b = (Block) c;
+      if (b instanceof CombinedDrill || list.contains(b.name) || NoCombo.blockedByClass(b))
+        continue;
+      boolean isDrill = isExact(b, Drill.class) || isExact(b, BeamDrill.class)
+          || isExact(b, BurstDrill.class);
+      if (!isDrill)
+        continue;
+      try {
+        CombinedDrill cd = createCombo(b, CombinedDrill.class);
+        if (isExact(b, BeamDrill.class))
+          cd.mode = CombinedDrill.Mode.beam;
+        else if (isExact(b, BurstDrill.class))
+          cd.mode = CombinedDrill.Mode.burst;
+        else
+          cd.mode = CombinedDrill.Mode.drill;
+        copyFields(b, cd);
+        cd.init();
+        cd.postInit();
+        if (visuals())
+          cd.loadIcon();
+        postInit(cd);
+        count++;
+      } catch (Throwable t) {
+        Log.err("[combine] 组合钻头 @ 装配失败（这种钻头不参与替换）", b.name, t);
+      }
+    }
+    Log.info("[combine] 组合钻头：@ 种钻头已装配", count);
+  }
+
+  /**
+   * 每种钻头一个"压成 1x1"的隐藏版本（阴影上摆钻头时由 {@code CombinedDrill.onNewPlan} 顶替）。
+   *
+   * <p>它本体只占 1 格，但 {@code mineSize} 记着原来的边长 —— 挖矿仍按"原来 size×size 每格
+   * 都盖住了矿物"算；阴影区域里的这些 1x1 钻头共用一口物品 / 液体池。
+   */
+  void createShadowDrills() {
+    if (shadowDrillsReady)
+      return;
+    shadowDrillsReady = true;
+    Seq<Content> snapshot = new Seq<>(Vars.content.getBy(ContentType.block));
+    int made = 0;
+    for (var c : snapshot) {
+      if (!(c instanceof CombinedDrill cd))
+        continue;
+      if (cd.shadowShrunk || cd.shadowVariant != null || cd.size <= 1)
+        continue;
+      try {
+        CombinedDrill sh = new CombinedDrill("shadow-" + cd.name);
+        copyFields(cd, sh);
+        sh.shadowShrunk = true;
+        sh.shadowVariant = sh;
+        sh.mineSize = cd.size;
+        sh.size = 1;
+        sh.localizedName = cd.localizedName == null ? cd.name : cd.localizedName;
+        sh.description = "压成 1 格的钻头（只出现在矿物阴影上）：挖矿速度仍按原来 "
+            + cd.size + "x" + cd.size + " 每格都盖住了矿物计算。";
+        sh.buildVisibility = BuildVisibility.hidden;
+        // requirements 必须保留原钻头的造价：建造扣料和拆除退料都读这一份。
+        sh.category = cd.category;
+        sh.requirements = cd.requirements == null ? new ItemStack[0] : cd.requirements.clone();
+        sh.alwaysUnlocked = true;
+        sh.init();
+        sh.postInit();
+        try {
+          sh.setBars();
+        } catch (Throwable ignored) {
+        }
+        // 贴图抄原钻头：不能按 shadow-… 这个内部名去图集里找。
+        CombinedDrill.copyVisuals(cd, sh);
+        shadowIconFallback(cd, sh);
+        cd.shadowVariant = sh;
+        made++;
+      } catch (Throwable t) {
+        Log.err("[combine] 矿物阴影：@ 的 1x1 版本装配失败（这种钻头不参与阴影压格）", cd.name, t);
+      }
+    }
+    Log.info("[combine] 矿物阴影：@ 种钻头有了压成 1x1 的版本", made);
+  }
+
+  /** 1x1 版本的图标兜底：抄不到原钻头那份就给 error，uiIcon/fullIcon/region 都不留 null。 */
+  static void shadowIconFallback(Block src, Block dst) {
+    try {
+      Object error = (arc.Core.atlas == null) ? null : arc.Core.atlas.find("error");
+      if (dst.fullIcon == null)
+        dst.fullIcon = src.fullIcon != null ? src.fullIcon : (arc.graphics.g2d.TextureRegion) error;
+      if (dst.uiIcon == null)
+        dst.uiIcon = src.uiIcon != null ? src.uiIcon : dst.fullIcon;
+      if (dst.region == null)
+        dst.region = src.region != null ? src.region : dst.fullIcon;
+    } catch (Throwable ignored) {
     }
   }
 
@@ -537,11 +684,11 @@ public class Main extends Mod {
       comboConnector.requirements(Category.distribution, BuildVisibility.shown, connReqSerpulo);
       // 科技树挂在塞普罗（coreShard）上会把 shownPlanets 收成 {serpulo}（Planet.load 时
       // addPlanet 递归写入），埃里克尔就看不到了 —— 这里显式补回两个星球
-      comboConnector.shownPlanets.add(Planets.serpulo);
-      comboConnector.shownPlanets.add(Planets.erekir);
+      comboConnector.shownPlanets.clear();
       comboConnector.localizedName = "组合连接器";
       comboConnector.description = "连接两个组合体。连接器必须连续相邻地铺在两个组合体之间，才能共享物品、液体和电力。";
       comboConnector.health = 90;
+    //  comboConnector.alwaysUnlocked=true;
       comboConnector.size = 1;
       comboConnector.init();
       comboConnector.postInit();
@@ -554,12 +701,12 @@ public class Main extends Mod {
     comboNode = new ComboNode("node");
     try {
       comboNode.requirements(Category.distribution, BuildVisibility.shown, nodeReqSerpulo);
-      comboNode.shownPlanets.add(Planets.serpulo);
-      comboNode.shownPlanets.add(Planets.erekir);
+      comboNode.shownPlanets.clear();
       comboNode.localizedName = "组合节点";
       comboNode.description = "像电力节点一样在范围内连接组合体，共享物品、液体、电力和热量。";
       comboNode.health = 120;
       comboNode.size = 1;
+    //  comboNode.alwaysUnlocked = true;
       comboNode.maxNodes = 6;
       comboNode.laserRange = 18f;
       comboNode.init();
@@ -610,8 +757,7 @@ public class Main extends Mod {
     try {
       liquidUnloader.requirements(Category.liquid, BuildVisibility.shown, unloaderReqSerpulo);
       // 与组合节点同款双星球显示（不挂科技树，shownPlanets 显式声明两个星球）
-      liquidUnloader.shownPlanets.add(Planets.serpulo);
-      liquidUnloader.shownPlanets.add(Planets.erekir);
+      liquidUnloader.shownPlanets.clear();
       liquidUnloader.localizedName = "液体卸载器";
       liquidUnloader.description = "从相邻建筑中抽取选定的液体，再倾倒给下游。点选配置选择液体。";
       liquidUnloader.health = 80;

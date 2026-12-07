@@ -92,7 +92,10 @@ public final class ComboSharePanel {
       if (b instanceof ComboConnector.ComboConnectorBuild
           || b instanceof ComboNode.ComboNodeBuild)
         return false;
-      return combine.coop.CoopPanel.isCombined(b.block);
+      // merge/combineunit 提供的合体炮台、工厂也实现了 comboLeader/comboGroup 约定。
+      // 共享配置属于 combine 的网络层，因此这些跨模组组合体同样要能打开这张面板。
+      return combine.coop.CoopPanel.isCombined(b.block)
+          || combine.util.ComboReflect.isComboBuild(b);
     } catch (Throwable ignored) {
       return false;
     }

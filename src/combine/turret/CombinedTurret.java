@@ -869,7 +869,9 @@ public class CombinedTurret extends Turret {
 
     @Override
     public boolean acceptLiquid(Building source, Liquid liquid) {
-      if (!block.hasLiquids)
+      if (!block.hasLiquids || liquids == null || liquid == null)
+        return false;
+      if (source != null && source.liquids == liquids)
         return false;
       // ConsumeLiquidFilter.apply 会把所有合格冷却液写进 liquidFilter，
       // 所以组级消耗表已经覆盖了 coolant，不必再逐个成员问 cl.consumes()
@@ -891,7 +893,7 @@ public class CombinedTurret extends Turret {
         liquids.add(liquid, actual);
       // 未接收部分退回源端，防止源端因 9999 假容量被过度扣除
       float refund = amount - actual;
-      if (refund > 0.001f && source != null && source.liquids != null)
+      if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
         source.liquids.add(liquid, refund);
     }
 

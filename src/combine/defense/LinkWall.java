@@ -72,10 +72,18 @@ public class LinkWall extends Wall {
 
   /** 本帧待重算分组的墙（见 {@link LinkWallBuild#markSelfDirty()}）。 */
   private static final ObjectSet<LinkWallBuild> pendingRebuild = new ObjectSet<>();
+  /** 本帧血量池有变化、等待统一摊回各格的组 leader。 */
+  private static final ObjectSet<LinkWallBuild> pendingHealth = new ObjectSet<>();
 
   /** 在 Main.init() 里注册一次：每帧最多重算一遍（跑在建筑 update 之前）。 */
   public static void register() {
     arc.Events.run(mindustry.game.EventType.Trigger.update, LinkWall::flushPending);
+    // 子弹碰撞发生在建筑 update 之后；这里再把本帧累计的池子变化摊一次。
+    arc.Events.run(mindustry.game.EventType.Trigger.afterGameUpdate, LinkWall::flushPendingHealth);
+    arc.Events.on(mindustry.game.EventType.WorldLoadBeginEvent.class, e -> {
+      pendingRebuild.clear();
+      pendingHealth.clear();
+    });
   }
 
   private static void flushPending() {
@@ -92,6 +100,33 @@ public class LinkWall extends Wall {
         w.rebuildLinks();
       } catch (Throwable ignored) {
         // 分组重算失败不该影响游戏，下一帧还有机会
+      }
+    }
+  }
+
+  /**
+   * 把本帧累计的组血池变化摊回各格。
+   *
+   * <p>【性能】以前 {@link LinkWallBuild#damage(float)} 每吃一发子弹都要遍历整组
+   * 3~4 遍并逐格 {@code healthChanged()}。几千格的墙对上持续弹幕后，开销随
+   * "组员数 × 子弹数" 增长，手机上会直接卡成幻灯片。现在受击只改组 leader 的
+   * O(1) 血池缓存，每 tick 最多统一摊平一次；不会改变总伤害或“整组同百分比”的语义。
+   */
+  private static void flushPendingHealth() {
+    if (pendingHealth.isEmpty())
+      return;
+    Seq<LinkWallBuild> list = new Seq<>();
+    for (LinkWallBuild wall : pendingHealth)
+      list.add(wall);
+    pendingHealth.clear();
+    for (LinkWallBuild wall : list) {
+      if (wall == null || wall.dead() || !wall.comboPoolDirty)
+        continue;
+      try {
+        wall.flushPoolHealth();
+      } catch (Throwable ignored) {
+        // 下一帧仍会保留脏标记并重试，不能因为一次异常影响整局更新。
+        pendingHealth.add(wall);
       }
     }
   }
@@ -181,6 +216,18 @@ public class LinkWall extends Wall {
     public int seqSize = 1;
 
     /**
+     * 组血池缓存（仅 leader 使用）。
+     *
+     * <p>各格 {@code health} 是展示/存档快照；同一 tick 内的多次伤害先在 leader
+     * 的池子上累计，帧末再一次性按最大血量比例摊回，避免每发子弹 O(组员数)。
+     */
+    public float comboPoolHealth = -1f;
+    public float comboPoolMax = -1f;
+    public boolean comboPoolDirty = false;
+    /** 整组被 HP 池打空时的批量摧毁标记；避免每个 onRemoved 再复制一次整组。 */
+    boolean groupDestroying = false;
+
+    /**
      * 本格的分组需要重算 —— **不立刻做**，攒到本帧收口跑一次。
      *
      * 【性能/用户报"多线程建造后帧率下降十分明显"】一次放置会连着触发
@@ -256,6 +303,8 @@ public class LinkWall extends Wall {
     }
 
     public void rebuildLinks() {
+      // 拓扑重算会重新汇总各格 health；先把本帧尚未摊回的伤害落到格上，避免丢账。
+      flushPendingHealth();
       Seq<LinkWallBuild> found = new Seq<>();
       // 不组合的队伍：自己就是一组（组员只有自己 → 伤害/治疗/门开关都退回原版单格行为）
       groupAllowedLast = groupAllowed();
@@ -284,6 +333,9 @@ public class LinkWall extends Wall {
         linkLeader = null;
         linksDirty = false;
         seqSize = 1;
+        comboPoolHealth = health;
+        comboPoolMax = maxHealth;
+        comboPoolDirty = false;
         return;
       }
       ObjectSet<LinkWallBuild> visited = new ObjectSet<>();
@@ -341,10 +393,18 @@ public class LinkWall extends Wall {
         b.linkLeader = (b == newLeader) ? null : newLeader;
         b.linksDirty = false;
         b.seqSize = found.size;
+        if (b != newLeader) {
+          b.comboPoolHealth = -1f;
+          b.comboPoolMax = -1f;
+          b.comboPoolDirty = false;
+        }
       }
       // 成员增删后也摊平（新加进来的满血墙不会和受伤的同伴差一截）
+      newLeader.comboPoolHealth = poolHealth(found);
+      newLeader.comboPoolMax = poolMax(found);
+      newLeader.comboPoolDirty = false;
       if (found.size > 1)
-        redistributeHealth();
+        distributeHealth(found, newLeader.comboPoolHealth, newLeader.comboPoolMax);
     }
 
     /** 被"组合节点/连接器"接起来的墙也要算同一组（于是血池、门联动这些整组行为跟着走）。 */
@@ -476,11 +536,28 @@ public class LinkWall extends Wall {
 
     @Override
     public void onRemoved() {
+      // 整组血量池归零：members 已经把本格标成 groupDestroying，直接线性清掉本地分组。
+      // 以前这里每拆一格都会 new Seq(group()) 再扫全组，整组一起倒下就是 O(N²)。
+      if (groupDestroying) {
+        links = new Seq<>();
+        linkLeader = null;
+        linksDirty = false;
+        seqSize = 1;
+        comboPoolHealth = -1f;
+        comboPoolMax = -1f;
+        comboPoolDirty = false;
+        super.onRemoved();
+        return;
+      }
+      flushPoolHealth();
       Seq<LinkWallBuild> members = new Seq<>(group());
       for (LinkWallBuild b : members) {
         if (b != this && !b.dead()) {
           b.linkLeader = null;
           b.linksDirty = true;
+          b.comboPoolHealth = -1f;
+          b.comboPoolMax = -1f;
+          b.comboPoolDirty = false;
         }
       }
       links = new Seq<>();
@@ -488,6 +565,9 @@ public class LinkWall extends Wall {
       linkLeader = null;
       linksDirty = false;
       seqSize = 1;
+      comboPoolHealth = -1f;
+      comboPoolMax = -1f;
+      comboPoolDirty = false;
       super.onRemoved();
     }
 
@@ -718,20 +798,22 @@ public class LinkWall extends Wall {
      */
     @Override
     public void heal(float amount) {
-      Seq<LinkWallBuild> members = liveMembers();
-      if (members.size <= 1) {
+      LinkWallBuild leader = leader();
+      if (seqSize <= 1) {
         super.heal(amount);
         return;
       }
+      leader.ensurePoolHealth();
       // 【整组=一整面墙】治疗量加在"血池总量"上，再按各成员最大血量摊回去。
       //
       // 以前的写法是 super.heal(amount)（只治这一格，并且会被这格的 maxHealth 截断）
       // 之后再 redistributeHealth()：血池越接近满，那一次治疗里被截掉的部分就越多，
       // 于是每修一次只涨"当前缺口"的一小部分（几何收敛），最后卡在比满血低一点点的
       // 浮点定点上 —— 表现就是**怎么修都还是破损状态**（用户报的）。
-      float pool = poolHealth(members);
-      float totalMax = poolMax(members);
-      distributeHealth(members, Math.min(pool + amount, totalMax), totalMax);
+      float totalMax = leader.comboPoolMax;
+      leader.comboPoolHealth = Math.min(leader.comboPoolHealth + amount, totalMax);
+      leader.comboPoolDirty = true;
+      pendingHealth.add(leader);
     }
 
     /** 组里还活着的成员（死掉的格子不该继续摊血，否则活着的永远修不满）。 */
@@ -793,7 +875,45 @@ public class LinkWall extends Wall {
       Seq<LinkWallBuild> members = liveMembers();
       if (members.size <= 1)
         return;
-      distributeHealth(members, poolHealth(members), poolMax(members));
+      LinkWallBuild leader = leader();
+      leader.comboPoolHealth = poolHealth(members);
+      leader.comboPoolMax = poolMax(members);
+      distributeHealth(members, leader.comboPoolHealth, leader.comboPoolMax);
+      leader.comboPoolDirty = false;
+    }
+
+    /** 第一次受击/治疗时把旧存档里的逐格血量汇总成 leader 缓存。 */
+    private void ensurePoolHealth(Seq<LinkWallBuild> members) {
+      if (comboPoolMax < 0f) {
+        comboPoolHealth = poolHealth(members);
+        comboPoolMax = poolMax(members);
+      }
+    }
+
+    /** 延迟汇总版本：正常分组完成后缓存已经存在，受击热路径不会再遍历组员。 */
+    private void ensurePoolHealth() {
+      if (comboPoolMax < 0f)
+        ensurePoolHealth(liveMembers());
+    }
+
+    /** 把 leader 上的累计血池变化摊回这一组；同一 tick 的多次伤害只走到这里一次。 */
+    public void flushPoolHealth() {
+      LinkWallBuild leader = leader();
+      if (leader != this)
+        leader.flushPoolHealth();
+      if (!comboPoolDirty || dead())
+        return;
+      comboPoolDirty = false;
+      pendingHealth.remove(this);
+      Seq<LinkWallBuild> members = liveMembers();
+      if (members.size <= 1) {
+        if (comboPoolMax >= 0f)
+          health = Mathf.clamp(comboPoolHealth, 0f, maxHealth);
+        healthChanged();
+        return;
+      }
+      ensurePoolHealth(members);
+      distributeHealth(members, comboPoolHealth, comboPoolMax);
     }
 
     @Override
@@ -820,20 +940,26 @@ public class LinkWall extends Wall {
       } else {
         damage /= dm;
       }
-      Seq<LinkWallBuild> members = liveMembers();
-      if (members.isEmpty())
-        return;
-      float totalMax = poolMax(members);
+      LinkWallBuild leader = leader();
+      leader.ensurePoolHealth();
+      float totalMax = leader.comboPoolMax;
       if (totalMax <= 0.001f) {
         super.damage(damage);
         return;
       }
-      // 伤害从"血池总量"里扣，再摊平：各格始终保持同一个百分比，
-      // 不会出现"某一格血量先见底就被单独打掉"，也不会因为那一格见底把满血同伴一起带走。
-      float pool = Math.max(poolHealth(members) - damage, 0f);
-      distributeHealth(members, pool, totalMax);
+      // 同一 tick 的子弹只更新 leader 缓存；帧末 flushPendingHealth 再统一摊平。
+      // 这样总伤害、整组共享血池和各格同百分比都不变，单发成本不再是 O(组员数)。
+      float pool = Math.max(leader.comboPoolHealth - damage, 0f);
+      leader.comboPoolHealth = pool;
+      leader.comboPoolDirty = true;
+      pendingHealth.add(leader);
       // 只有整组的血池被打空，这面组合墙才算倒
       if (pool <= 0.001f) {
+        leader.comboPoolDirty = false;
+        pendingHealth.remove(leader);
+        Seq<LinkWallBuild> members = leader.liveMembers();
+        for (LinkWallBuild b : members)
+          b.groupDestroying = true;
         for (LinkWallBuild b : members)
           if (!b.dead())
             b.kill();

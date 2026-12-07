@@ -1327,6 +1327,8 @@ public class CombinedGenerator extends ConsumeGenerator {
     public boolean acceptLiquid(Building source, Liquid liquid) {
       if (!block.hasLiquids)
         return false;
+      if (source != null && source.liquids == liquids)
+        return false;
       return block.consumesLiquid(liquid) && liquids.get(liquid) < comboTotalLiquidCap - 0.001f;
     }
 
@@ -1371,7 +1373,7 @@ public class CombinedGenerator extends ConsumeGenerator {
       if (actual > 0.001f)
         liquids.add(liquid, actual);
       float refund = amount - actual;
-      if (refund > 0.001f && source != null && source.liquids != null)
+      if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
         source.liquids.add(liquid, refund);
     }
 

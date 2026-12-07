@@ -1,0 +1,8 @@
+{
+  "name": "combine-js-fixture",
+  "displayName": "Combine JS Fixture",
+  "author": "Codex",
+  "description": "Headless regression fixture for JS extension blocks.",
+  "version": "1.0",
+  "minGameVersion": "160"
+}

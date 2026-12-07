@@ -483,7 +483,7 @@ public class CombinedWallCrafter extends WallCrafter {
             if (!block.hasLiquids || liquid == null)
                 return false;
             // 只收本机真正消费的液体（高级墙壁粉碎机 = 氢气）；纯产出的墙切割机仍然拒收。
-            return block.consumesLiquid(liquid)
+            return (source == null || source.liquids != liquids) && block.consumesLiquid(liquid)
                     && liquids != null && liquids.get(liquid) < Math.max(comboTotalLiquidCap, 1f) - 0.01f;
         }
 

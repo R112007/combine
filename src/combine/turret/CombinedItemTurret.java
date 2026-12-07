@@ -249,6 +249,14 @@ public class CombinedItemTurret extends ItemTurret {
     /** perItemCap() 的每-tick 缓存（组总弹容），避免收弹路径每次都遍历整组。 */
     public long comboAmmoCapTick = Long.MIN_VALUE;
     public float comboAmmoCapSum = 1f;
+    /** 组内弹药归属查询缓存：每 tick 只遍历整组一次。 */
+    public long comboAmmoLookupTick = Long.MIN_VALUE;
+    public ItemTurret[] comboAmmoOwnerByItem = new ItemTurret[0];
+    public Seq<Item> comboAmmoTypeCache = new Seq<>();
+    /** 弹仓归一化每 tick 最多一次，别为每一发重新建表并扫整组。 */
+    public long comboAmmoNormalizeTick = Long.MIN_VALUE;
+    /** leader 批量从池子供弹时，尾端统一 sync 一次，避免每发都两轮遍历全组。 */
+    public boolean comboBatchAmmoPull = false;
 
     /** 内容按组合体同步，但 peek()/any() 只返回本建筑当前可使用的弹药。 */
     private class DisplayAmmoSeq extends Seq<Turret.AmmoEntry> {
@@ -325,7 +333,13 @@ public class CombinedItemTurret extends ItemTurret {
 
     @Override
     public boolean acceptLiquid(mindustry.gen.Building source, Liquid liquid) {
-      if (!block.hasLiquids)
+      if (!block.hasLiquids || liquid == null || liquids == null)
+        return false;
+      // 同一份共享模块里“目标加一份、源端再减一份”没有实际搬运；若仍返回 true，
+      // dump/transfer 会把它当成功并反复重试，看起来就是无限接收液体。
+      if (source != null && source.liquids == liquids)
+        return false;
+      if (!ComboReflect.groupConsumesLiquid(this, liquid))
         return false;
       // FIX: 共享液体池的接收上限用全组总容量, 而非单台 block.liquidCapacity
       return liquids.get(liquid) < perLiquidCap() - 0.0001f;
@@ -340,7 +354,7 @@ public class CombinedItemTurret extends ItemTurret {
       if (actual > 0.001f)
         liquids.add(liquid, actual);
       float refund = amount - actual;
-      if (refund > 0.001f && source != null && source.liquids != null)
+      if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
         source.liquids.add(liquid, refund);
     }
 
@@ -494,6 +508,8 @@ public class CombinedItemTurret extends ItemTurret {
       }
       newLeader.comboLeader = null;
       newLeader.comboAmmoCapTick = Long.MIN_VALUE;
+      newLeader.comboAmmoLookupTick = Long.MIN_VALUE;
+      newLeader.comboAmmoNormalizeTick = Long.MIN_VALUE;
 
       // 【客户端不要动弹仓】弹仓是服务端权威数据：客户端的弹仓只能来自 block snapshot
       //（ItemTurret 把 ammo 写在 write()/read() 里，同步快照走同一套字节）。
@@ -789,6 +805,12 @@ public class CombinedItemTurret extends ItemTurret {
       // 会把快照数据和本机池子搅在一起，表现就是弹量忽上忽下、重合的那份被吃掉）
       if (net.client())
         return;
+      // 整组只由 leader 抽一次。以前每台成员都抽，再通过 handleItem 把结果复制给全组，
+      // 不同弹药越多，重复的 O(N²) 归一化/归属扫描越明显。
+      CombinedItemTurretBuild groupLeader = leader();
+      if (groupLeader != this)
+        return;
+      groupLeader.ensureAmmoLookupCache();
       // 注意用 perItemCap()（= 组内各台 maxAmmo 之和）而不是 maxAmmo：
       // maxAmmo 是原版**单台**的总弹仓上限，组合体十几台共享一个弹仓时
       // 用它当上限就会出现"仓库里 100+ 铜、炮塔只进 39，而每种弹药上限写着 400+"（用户报的）。
@@ -799,8 +821,10 @@ public class CombinedItemTurret extends ItemTurret {
         // 池子里铜一直有货，于是每 tick 的额度全被铜吃光，石墨/硅永远是 0 ——
         // 表现就是"只能进一种弹药"（用户截图里铜 32/450、石墨 0/450、硅 0/450）。
         // 现在把每 tick 的额度按弹药种类均分，几种弹药一起往里装。
-        int perType = Math.max(2, pullAmmoPerTick / Math.max(ammoTypes.size, 1));
-        for (Item item : ammoTypes.keys()) {
+        int typeCount = Math.max(groupLeader.comboAmmoTypeCache.size, 1);
+        int perType = Math.max(2, pullAmmoPerTick / typeCount);
+        groupLeader.comboBatchAmmoPull = true;
+        for (Item item : groupLeader.comboAmmoTypeCache) {
           if (items.get(item) <= 0)
             continue;
           int guard = 0;
@@ -809,16 +833,18 @@ public class CombinedItemTurret extends ItemTurret {
             handleItem(this, item);
           }
         }
+        groupLeader.comboBatchAmmoPull = false;
+        groupLeader.syncAmmo();
+        for (CombinedItemTurretBuild member : groupLeader.group())
+          if (member.isValid())
+            member.totalAmmo = groupLeader.totalAmmo;
       } catch (Throwable ignored) {
+        groupLeader.comboBatchAmmoPull = false;
         // 供弹出问题不该把炮塔/游戏带崩，下一帧再试
       }
     }
 
     public ItemTurret findOwnerBlock(Item item) {
-      for (CombinedItemTurretBuild m : group()) {
-        if (m.isValid() && m.block instanceof ItemTurret mt && mt.ammoTypes.containsKey(item))
-          return mt;
-      }
       return ownerFor(item);
     }
 
@@ -850,18 +876,46 @@ public class CombinedItemTurret extends ItemTurret {
       syncAmmo();
     }
 
+    /** 同一 tick 内只归一化一次；后续 handleItem 直接追加/更新条目。 */
+    public void ensureAmmoNormalized() {
+      if (comboAmmoNormalizeTick == state.updateId)
+        return;
+      comboAmmoNormalizeTick = state.updateId;
+      normalizeAmmoEntries();
+    }
+
+    /** 建立"物品 -> 能使用它的组员"和整组弹药种类并集，供本 tick 的供弹路径复用。 */
+    public void ensureAmmoLookupCache() {
+      if (comboAmmoLookupTick == state.updateId)
+        return;
+      comboAmmoLookupTick = state.updateId;
+      int itemsN = Math.max(content.items().size, 1);
+      if (comboAmmoOwnerByItem.length < itemsN)
+        comboAmmoOwnerByItem = new ItemTurret[itemsN];
+      else
+        java.util.Arrays.fill(comboAmmoOwnerByItem, null);
+      comboAmmoTypeCache.clear();
+      for (CombinedItemTurretBuild member : group()) {
+        if (member == null || !member.isValid() || !(member.block instanceof ItemTurret owner)
+            || owner.ammoTypes == null)
+          continue;
+        for (Item item : owner.ammoTypes.keys()) {
+          if (item == null || item.id >= comboAmmoOwnerByItem.length)
+            continue;
+          if (comboAmmoOwnerByItem[item.id] == null) {
+            comboAmmoOwnerByItem[item.id] = owner;
+            comboAmmoTypeCache.add(item);
+          }
+        }
+      }
+    }
+
     public ItemTurret ownerFor(Item item) {
-      if (ammoTypes != null && ammoTypes.containsKey(item))
-        return (ItemTurret) block;
+      if (item == null || item.id < 0)
+        return null;
       CombinedItemTurretBuild lead = leader();
-      if (lead != this && lead.block instanceof ItemTurret lt && lt.ammoTypes != null
-          && lt.ammoTypes.containsKey(item))
-        return lt;
-      for (CombinedItemTurretBuild m : group())
-        if (m != null && m.isValid() && m != this && m.block instanceof ItemTurret mt
-            && mt.ammoTypes != null && mt.ammoTypes.containsKey(item))
-          return mt;
-      return null;
+      lead.ensureAmmoLookupCache();
+      return item.id < lead.comboAmmoOwnerByItem.length ? lead.comboAmmoOwnerByItem[item.id] : null;
     }
 
     @Override
@@ -889,7 +943,7 @@ public class CombinedItemTurret extends ItemTurret {
         return;
 
       CombinedItemTurretBuild lead = leader();
-      lead.normalizeAmmoEntries();
+      lead.ensureAmmoNormalized();
       float room = lead.perItemCap() - lead.amountOf(item);
       int add = (int) type.ammoMultiplier;
       if (room < add)
@@ -933,10 +987,12 @@ public class CombinedItemTurret extends ItemTurret {
         selected = item;
 
       lastInput = item;
-      lead.syncAmmo();
-      for (CombinedItemTurretBuild m : group())
-        if (m.isValid())
-          m.totalAmmo = lead.totalAmmo;
+      if (!lead.comboBatchAmmoPull) {
+        lead.syncAmmo();
+        for (CombinedItemTurretBuild m : group())
+          if (m.isValid())
+            m.totalAmmo = lead.totalAmmo;
+      }
     }
 
     @Override

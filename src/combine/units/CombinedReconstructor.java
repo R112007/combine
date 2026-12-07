@@ -111,6 +111,8 @@ public class CombinedReconstructor extends Reconstructor implements IUnitCombo.I
         public boolean acceptLiquid(Building source, Liquid liquid) {
             if (!block.hasLiquids)
                 return false;
+            if (source != null && source.liquids == liquids)
+                return false;
             boolean needed = ComboReflect.groupConsumesLiquid(this, liquid);
             return needed && liquids != null && liquids.get(liquid) < comboTotalLiquidCap - 0.001f;
         }
@@ -125,7 +127,7 @@ public class CombinedReconstructor extends Reconstructor implements IUnitCombo.I
                 liquids.add(liquid, actual);
             // 未接收部分退回源端，防止源端因 9999 假容量被过度扣除
             float refund = amount - actual;
-            if (refund > 0.001f && source != null && source.liquids != null)
+            if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
                 source.liquids.add(liquid, refund);
         }
 

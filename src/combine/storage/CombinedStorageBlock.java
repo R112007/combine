@@ -408,7 +408,10 @@ public class CombinedStorageBlock extends StorageBlock {
     // 那不是"被多个分量共用的残留池"：拿去 split 会把核心库存按各分量容量复制成好几份
     // （核心那份还原封不动），下次再并回核心就把副本加进去 —— 物品凭空翻倍
     // （用户报的"钢化玻璃从 4500 变 7000+"，最后被"超容截断"压到容量值，所以看着正好等于容量）。
-    splitSharedModules(standaloneComps);
+    // 读档时每台仓库手里是同一份池子的全量副本，不是“断开后残留的共享池”。
+    // 暂态分组可能还没恢复完整，此时按组比例拆会直接变成“原量 ÷ 组数”。
+    if (!dedupe)
+      splitSharedModules(standaloneComps);
 
     // ---- 5) 核心容量 = 自身 + 所有连通的仓库；超容截断 ----
     ItemModule coreItems = null;
@@ -714,9 +717,94 @@ public class CombinedStorageBlock extends StorageBlock {
       track(this);
     }
 
+    /**
+     * 仓库被拆掉、框选成建筑载荷或在 PayloadLoader 上搬运前，先把它从原来的共享池里摘出去。
+     *
+     * <p>以前只调用 {@link #untrack(CombinedStorageBuild)}。运行期重算会发现“少了一台仓库”，
+     * 但被搬走的那台仍在 PayloadLoader 手里，并且 {@code items} 还指着原组的那一份模块；
+     * PayloadLoader 往载荷里装货时会继续写进原仓库组，卸载后也带着旧引用回来，表现为
+     * “放到 PayloadLoader 上以后，和其它仓库的连接状态没刷新”。
+     *
+     * <p>处理口径：
+     * <ul>
+     * <li>已并进核心：库存属于核心，载荷拿一份空池，核心库存不动；</li>
+     * <li>独立仓库组/组合网络：按本台基础容量占全组容量的比例拆出一份，旧池同步扣掉这一份，
+     * 总量守恒；载荷搬回来时是一台真正独立的仓库，重新相邻后由正常拓扑事件重新并组；</li>
+     * <li>本来就独占一份模块：保留原模块。</li>
+     * </ul>
+     */
+    void detachSharedPoolBeforeRemoval() {
+      ItemModule old = items;
+      CoreBuild linked = linkedCoreOf();
+      linkedCore = null;
+      comboStorageCap = -1;
+      comboGroupSize = 1;
+      if (old == null)
+        return;
+
+      // 核心池是“核心 + 连通仓库”的总库存；搬走一台仓库不能从核心里切一块出来。
+      if (linked != null && old == linked.items) {
+        items = new ItemModule();
+        return;
+      }
+
+      Seq<Building> members = ComboNet.componentMembers(this);
+      int myCap = Math.max(ComboReflect.baseItemCap(this), 1);
+      int totalCap = myCap;
+      boolean shared = false;
+      for (Building member : members) {
+        if (member == null || member == this || !ComboReflect.inWorld(member) || member.items != old)
+          continue;
+        if (member instanceof CoreBuild) {
+          // 组合网络索引还没刷新时也可能走到这里；库存归核心，别把核心池拆走。
+          items = new ItemModule();
+          return;
+        }
+        shared = true;
+        totalCap += Math.max(ComboReflect.baseItemCap(member), 1);
+      }
+      if (!shared)
+        return;
+
+      ItemModule detached = new ItemModule();
+      for (Item item : content.items()) {
+        int amount = old.get(item);
+        if (amount <= 0)
+          continue;
+        int take = Math.min(amount, Math.round(amount * (float) myCap / Math.max(totalCap, 1)));
+        if (take > 0) {
+          detached.add(item, take);
+          old.remove(item, take);
+        }
+      }
+      detached.stopFlow();
+      old.stopFlow();
+      items = detached;
+    }
+
+    /**
+     * 任何邻近拓扑变化都立刻让仓库组重算。
+     *
+     * <p>仓库方块 {@code update=false}，不是每个放置路径都会触发我们监听的 TileChange /
+     * BuildEnd 事件（PayloadLoader、蓝图放置和部分模组搬运尤其容易漏）。原版仍会调用
+     * {@code onProximityUpdate()}，因此把它作为最后一道可靠的拓扑通知。
+     */
+    @Override
+    public void onProximityUpdate() {
+      super.onProximityUpdate();
+      dirty = true;
+      // 仓库不在 Groups.build 里，原版拓扑事件到这里就结束了；组合网络自己不一定会
+      // 因为这一格而置脏。显式通知它，保证节点/连接器/面板的成员索引当场失效。
+      ComboNet.topologyChanged();
+    }
+
     @Override
     public void onRemoved() {
+      detachSharedPoolBeforeRemoval();
       untrack(this);
+      // 【链接必须立刻断】搬运/蓝图/模组拆除不一定走我们监听的 TileChange 判据；
+      // 只清仓库自身 dirty 会让 ComboNet.netByPos / memberMask 还留着旧位置。
+      ComboNet.disconnectRemovedMember(this);
       super.onRemoved();
     }
 
@@ -732,7 +820,9 @@ public class CombinedStorageBlock extends StorageBlock {
       // 同池建筑（组合节点/连接器并进来的工厂或别的仓库）把物品"搬"进本仓库时，
       // 两边其实是同一个 ItemModule：加 1 再被对方减 1，等于没搬，却会让对方的
       // dump() 以为已经成功。返回 false，对方才会继续找真正的传送带/管道出口。
-      if (source != null && source.items == items)
+      // PayloadLoader 装货时 source == this：这是合法自装，不是“同池两栋建筑互相倒货”。
+      // 只拦不同建筑共用同一模块，才不会把载荷仓库自己永远拒收。
+      if (source != null && source != this && source.items == items)
         return false;
       return super.acceptItem(source, item);
     }
@@ -802,6 +892,27 @@ public class CombinedStorageBlock extends StorageBlock {
         }
       }
       return out;
+    }
+
+    /**
+     * 通用组合网络按 group()/leader() 读取本地组合体。
+     *
+     * <p>组合仓库原先只有自己的 cluster()，没有实现 ComboReflect 的约定，于是
+     * ComboNet.componentMembers(仓库) 只看到这一台：悬浮面板的分子是整簇池子，
+     * 分母却仍是单台 itemCapacity。把仓库簇接进同一座桥后，容量、成员数和面板
+     * 都按整簇计算。
+     */
+    public Seq<Building> group() {
+      return new Seq<>(cluster());
+    }
+
+    /** 仓库簇组长：坐标最小的那台，和 ComboNet/拆分算法的 leader 口径一致。 */
+    public Building leader() {
+      CombinedStorageBuild lead = this;
+      for (CombinedStorageBuild member : cluster())
+        if (member.isValid() && member.pos() < lead.pos())
+          lead = member;
+      return lead;
     }
 
     /**

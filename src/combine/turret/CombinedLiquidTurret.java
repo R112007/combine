@@ -617,7 +617,9 @@ public class CombinedLiquidTurret extends LiquidTurret {
 
     @Override
     public boolean acceptLiquid(Building source, Liquid liquid) {
-      if (!block.hasLiquids)
+      if (!block.hasLiquids || liquids == null || liquid == null)
+        return false;
+      if (source != null && source.liquids == liquids)
         return false;
       // 输入限制：只接受本炮塔的弹药液体（非弹药液体一律拒之门外）
       if (!((CombinedLiquidTurret) block).ammoTypes.containsKey(liquid))
@@ -640,7 +642,7 @@ public class CombinedLiquidTurret extends LiquidTurret {
       }
       // 未接收部分退回源端，防止源端因 9999 假容量被过度扣除
       float refund = amount - actual;
-      if (refund > 0.001f && source != null && source.liquids != null)
+      if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
         source.liquids.add(liquid, refund);
     }
 

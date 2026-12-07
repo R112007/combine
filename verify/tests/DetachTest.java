@@ -34,6 +34,8 @@ public class DetachTest implements ApplicationListener{
         java.lang.reflect.Method eligible = coop.getMethod("eligibleByClass", Block.class);
         Map map = Vars.maps.all().find(m -> m.name().contains("Archipelago"));
         Vars.world.loadMap(map, map.applyRules(Gamemode.survival));
+        // 纯 headless 没有玩家/核心；禁用结算，避免第三方 GameOver 回调误读 Vars.player。
+        Vars.state.rules.canGameOver = false;
         Vars.logic.play();
         run(20);
         Block prod = findAny(new String[]{"coop-producer", "废土科技-冶炼厂", "废土科技-冷却机"});

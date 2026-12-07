@@ -103,14 +103,38 @@ public class ComboUi {
    * 于是面板上会多出一条 水 160/9.99K 的假条，还和组合自己的液条重复。
    */
   public static void addPowerBar(arc.scene.ui.layout.Table table, mindustry.gen.Building self, float totalUsage) {
-    if (table == null || self == null || self.power == null || totalUsage <= 0.001f) return;
-    final float usage = totalUsage;
+    float initialUsage = panelPowerUsage(self);
+    if (table == null || self == null || self.power == null || initialUsage <= 0.001f) return;
     final mindustry.world.modules.PowerModule pw = self.power;
     table.add(new mindustry.ui.Bar(
-        () -> "电力 " + arc.util.Strings.fixed(usage * pw.status * 60f, 1) + " ⚡/s",
+        () -> {
+          float usage = panelPowerUsage(self);
+          return "电力 " + arc.util.Strings.fixed(usage * pw.status * 60f, 1) + " ⚡/s";
+        },
         () -> mindustry.graphics.Pal.power,
         () -> pw.status)).width(COMPOSITION_WIDTH).height(18f).pad(4).left();
     table.row();
+  }
+
+  /** 面板当前作用域的真实请求功率；动态耗电方块走 requestedPower。 */
+  public static float panelPowerUsage(mindustry.gen.Building self) {
+    if (self == null)
+      return 0f;
+    float total = 0f;
+    boolean shared = combine.net.ComboShare.shares(self, combine.net.ComboShare.POWER);
+    arc.struct.Seq<mindustry.gen.Building> members = shared
+        ? combine.net.ComboNet.displayMembers(self, 1)
+        : arc.struct.Seq.with(self);
+    for (mindustry.gen.Building member : members) {
+      if (member == null || !member.isValid() || member.block == null || member.block.consPower == null)
+        continue;
+      try {
+        total += Math.max(0f, member.block.consPower.requestedPower(member));
+      } catch (Throwable ignored) {
+        total += Math.max(0f, member.block.consPower.usage);
+      }
+    }
+    return total;
   }
 
   /** "组合体构成"那一行文字的宽度（信息面板固定 260 宽，留点内边距）。 */
@@ -168,45 +192,54 @@ public class ComboUi {
     if (table == null || self == null || self.block == null)
       return;
     try {
-      int itemCap = Math.max(combine.net.ComboNet.panelItemCap(self), 1);
       mindustry.world.modules.ItemModule items = combine.net.ComboNet.panelItemPool(self);
       if (items != null) {
         for (mindustry.type.Item item : mindustry.Vars.content.items()) {
           int amount = items.get(item);
           if (amount <= 0)
             continue;
-          final int t = amount, c = itemCap;
           table.add(new mindustry.ui.Bar(
-              () -> item.localizedName + ": " + t + "/" + c,
+              () -> {
+                mindustry.world.modules.ItemModule live = combine.net.ComboNet.panelItemPool(self);
+                int current = live == null ? 0 : live.get(item);
+                return item.localizedName + ": " + current + "/"
+                    + Math.max(combine.net.ComboNet.panelItemCap(self), 1);
+              },
               () -> item.color,
-              () -> (float) t / c)).width(COMPOSITION_WIDTH).height(18f).pad(4).left();
+              () -> {
+                mindustry.world.modules.ItemModule live = combine.net.ComboNet.panelItemPool(self);
+                int cap = Math.max(combine.net.ComboNet.panelItemCap(self), 1);
+                return live == null ? 0f : Math.min(1f, live.get(item) / (float) cap);
+              })).width(COMPOSITION_WIDTH).height(18f).pad(4).left();
           table.row();
         }
       }
 
-      float liquidCap = Math.max(combine.net.ComboNet.panelLiquidCap(self), 1f);
       mindustry.world.modules.LiquidModule liquids = combine.net.ComboNet.panelLiquidPool(self);
       if (liquids != null) {
         for (mindustry.type.Liquid liquid : mindustry.Vars.content.liquids()) {
           float amount = liquids.get(liquid);
           if (amount <= 0.001f)
             continue;
-          final float t = amount, c = liquidCap;
           table.add(new mindustry.ui.Bar(
-              () -> liquid.localizedName + ": " + arc.util.Strings.fixed(t, 1) + "/" + arc.util.Strings.fixed(c, 1),
+              () -> {
+                mindustry.world.modules.LiquidModule live = combine.net.ComboNet.panelLiquidPool(self);
+                float current = live == null ? 0f : live.get(liquid);
+                return liquid.localizedName + ": " + arc.util.Strings.fixed(current, 1) + "/"
+                    + arc.util.Strings.fixed(Math.max(combine.net.ComboNet.panelLiquidCap(self), 1f), 1);
+              },
               () -> liquid.barColor != null ? liquid.barColor : liquid.color,
-              () -> t / c)).width(COMPOSITION_WIDTH).height(18f).pad(4).left();
+              () -> {
+                mindustry.world.modules.LiquidModule live = combine.net.ComboNet.panelLiquidPool(self);
+                float cap = Math.max(combine.net.ComboNet.panelLiquidCap(self), 1f);
+                return live == null ? 0f : Math.min(1f, live.get(liquid) / cap);
+              })).width(COMPOSITION_WIDTH).height(18f).pad(4).left();
           table.row();
         }
       }
 
       // 电力条：整网耗电（组里没人耗电就不画）
-      float totalPower = 0f;
-      for (mindustry.gen.Building m : combine.net.ComboNet.displayMembers(self, 1)) {
-        if (m != null && m.isValid() && m.block != null && m.block.consPower != null)
-          totalPower += m.block.consPower.usage;
-      }
-      addPowerBar(table, self, totalPower);
+      addPowerBar(table, self, panelPowerUsage(self));
     } catch (Throwable t) {
       if (reported.add("pools")) {
         Log.err("[combine] 组合面板画物品/液体/电力条失败（已跳过）", t);

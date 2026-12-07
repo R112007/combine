@@ -2000,7 +2000,7 @@ public class CombinedCrafter extends GenericCrafter {
             if (actual > 0.001f)
                 liquids.add(liquid, actual);
             float refund = amount - actual;
-            if (refund > 0.001f && source != null && source.liquids != null)
+            if (refund > 0.001f && source != null && source.liquids != null && source.liquids != liquids)
                 source.liquids.add(liquid, refund);
         }
 
